@@ -1,0 +1,14 @@
+# Secrets: keep only the example env file in git.
+.env
+.env.*
+!.env.example
+
+# Local agent state: codegraph index (per worktree), Claude Code local settings.
+.codegraph/
+.claude/settings.local.json
+
+# OS, editor and logs.
+.DS_Store
+*.swp
+.idea/
+*.log

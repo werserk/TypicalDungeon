@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# The done gate of this repo: the same command locally and in CI (job `checks` of .github/workflows/ci.yml).
+# Prints one line per check (ok, warn or FAIL, then the failing check's output) and exits 1 if any check fails.
+# Set up by project-init; the repo's own checks are the list below, the rest are the base checks.
+set -uo pipefail
+cd "$(git rev-parse --show-toplevel)" || exit 2
+# shellcheck source=versions.env
+. scripts/versions.env
+
+failed=0
+check() { # check LABEL COMMAND...: exit 0 is ok, 10 a warning, anything else a failure
+  local label=$1 start=$SECONDS log status
+  shift
+  log=$(mktemp)
+  "$@" >"$log" 2>&1 </dev/null
+  status=$?
+  case $status in
+    0) printf 'ok    %s (%ss)\n' "$label" $((SECONDS - start)) ;;
+    10) printf 'warn  %s: %s\n' "$label" "$(tail -n 1 "$log")" ;;
+    *)
+      printf 'FAIL  %s (exit %s)\n' "$label" "$status"
+      cat "$log"
+      [ "${GITHUB_ACTIONS:-}" = true ] && echo "::error::scripts/gate: $label failed"
+      failed=1
+      ;;
+  esac
+  rm -f "$log"
+}
+
+# Repo checks (interview answer C3): one shell command per "- " line, run from the repo root.
+repo_checks=()
+while IFS= read -r line; do
+  case $line in "- "*) repo_checks+=("${line#- }") ;; esac
+done <<'REPO_CHECKS'
+- python3 -m compileall -q .
+REPO_CHECKS
+for cmd in ${repo_checks[@]+"${repo_checks[@]}"}; do
+  check "$cmd" bash -c "$cmd"
+done
+
+# Base checks.
+check "markdown" npx -y "markdownlint-cli2@$MARKDOWNLINT_CLI2_VERSION"
+check "architecture map" python3 scripts/gate-checks.py map docs/ARCHITECTURE.md
+check "openspec validate" npx -y "@fission-ai/openspec@$OPENSPEC_VERSION" validate --all --strict --no-interactive
+check "openspec archived" python3 scripts/gate-checks.py archived
+check "tech debt" python3 scripts/gate-checks.py debt docs/debt/open --max 10
+
+exit "$failed"

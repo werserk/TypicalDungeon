@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "opt_out": false,
+  "catalog_version": "0.2.0",
+  "preset": "python-ml",
+  "templates": {
+    "AGENTS.md": 2,
+    "CLAUDE.md": 1,
+    ".github/pull_request_template.md": 1,
+    ".github/PULL_REQUEST_TEMPLATE/tech-debt.md": 1,
+    "docs/ARCHITECTURE.md": 2,
+    "docs/decisions/README.md": 1,
+    "docs/debt/README.md": 1,
+    "docs/debt/open/.gitkeep": 1,
+    ".gitignore": 1,
+    "scripts/gate": 1,
+    "scripts/gate-checks.py": 1,
+    "scripts/versions.env": 1,
+    ".github/workflows/ci.yml": 1,
+    ".markdownlint-cli2.jsonc": 1
+  },
+  "answers": {
+    "coordination": "solo",
+    "agent_tools": [
+      "claude-code",
+      "codex"
+    ]
+  }
+}
