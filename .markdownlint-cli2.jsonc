@@ -1,0 +1,18 @@
+// markdownlint-cli2 config of scripts/gate; set up by project-init.
+{
+  "config": {
+    "default": true,
+    // Long lines are allowed: tables and links do not wrap.
+    "MD013": false,
+    // Tables use compact pipes, not aligned columns.
+    "MD060": false,
+    // PR templates start with a comment and debt entries are front matter plus one line: no first-line heading.
+    "MD041": false,
+    // OpenSpec specs repeat headings such as "#### Scenario" under different requirements.
+    "MD024": {"siblings_only": true}
+  },
+  "globs": ["**/*.md"],
+  "gitignore": true,
+  // CLAUDE.md is one import line; .claude/ and .agents/ hold generated files that are never hand-edited.
+  "ignores": ["CLAUDE.md", ".claude/**", ".agents/**"]
+}

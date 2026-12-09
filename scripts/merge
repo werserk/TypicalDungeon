@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Merge a PR only when its gate is green. Set up by project-init.
+
+usage: scripts/merge <pr> [-R owner/repo] [--wait SECONDS] [--dry-run] [--owner-approved]
+
+Runs `gh` with whatever GitHub identity the caller gives it (agents: their own bot identity).
+It never prompts. In order, it refuses:
+  3  the PR is a draft, closed or already merged
+  6  the PR body has no `Risk: low|medium|high` line
+  5  CI is still running on the head commit, or has not reported yet (--wait polls instead)
+  4  the latest `gate` or `checks` check run (GitHub Actions) on the head commit is not
+     `success`: failed, cancelled, or skipped as on a draft
+  7  risk is high: ask the owner by question card; after his yes, run again with --owner-approved
+Then it squash-merges with `gh pr merge --squash --delete-branch --match-head-commit <sha>`,
+the PR title (#n) as subject and the PR body as message, and prints the merge commit.
+  0  merged (or, with --dry-run, would merge)
+  1  a gh call or the merge itself failed (GitHub's message is shown)
+  2  usage
+"""
+import argparse
+import json
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+CI_APP = "github-actions"
+POLL_SECONDS = 15
+
+
+class Stop(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def gh(*args):
+    out = subprocess.run(["gh", *args], capture_output=True, text=True)
+    if out.returncode:
+        raise Stop(1, f"gh {args[0]} {args[1] if len(args) > 1 else ''} failed: {out.stderr.strip()}")
+    return out.stdout
+
+
+def pr_view(pr, repo):
+    fields = "number,url,state,isDraft,headRefOid,title,body"
+    data = json.loads(gh("pr", "view", pr, *(["-R", repo] if repo else []), "--json", fields))
+    match = re.match(r"https://[^/]+/([^/]+/[^/]+)/pull/\d+$", data["url"])
+    if not match:
+        raise Stop(1, f"unexpected PR url {data['url']}")
+    data["repo"] = match.group(1)
+    return data
+
+
+def latest_run(repo, sha, name):
+    """The newest check run called `name` that GitHub Actions posted on `sha`, or None."""
+    lines = gh("api", "--paginate", "--jq", ".check_runs[] | @json",
+               f"repos/{repo}/commits/{sha}/check-runs?check_name={name}&filter=all&per_page=100")
+    runs = [json.loads(line) for line in lines.splitlines() if line.strip()]
+    runs = [r for r in runs if (r.get("app") or {}).get("slug") == CI_APP and r.get("name") == name]
+    return max(runs, key=lambda r: r["id"]) if runs else None
+
+
+def ci_verdict(repo, sha):
+    """(exit code, message); code 0 means green."""
+    gate, checks = latest_run(repo, sha, "gate"), latest_run(repo, sha, "checks")
+    short = sha[:12]
+    if gate is None or checks is None:
+        missing = " and ".join(n for n, r in (("gate", gate), ("checks", checks)) if r is None)
+        return 5, f"no {missing} check run on {short} yet"
+    for name, run in (("checks", checks), ("gate", gate)):
+        if run["status"] != "completed":
+            return 5, f"{name} is {run['status']} on {short}: {run.get('html_url', '')}"
+    if checks["conclusion"] != "success":
+        hint = " (a draft run; mark the PR ready)" if checks["conclusion"] == "skipped" else ""
+        return 4, f"checks is {checks['conclusion']}{hint} on {short}: {checks.get('html_url', '')}"
+    if (gate.get("check_suite") or {}).get("id") != (checks.get("check_suite") or {}).get("id"):
+        return 5, f"gate of the newest CI run on {short} has not reported yet"
+    if gate["conclusion"] != "success":
+        return 4, f"gate is {gate['conclusion']} on {short}: {gate.get('html_url', '')}"
+    return 0, f"gate and checks are success on {short}: {gate.get('html_url', '')}"
+
+
+def evaluate(args):
+    pr = pr_view(args.pr, args.repo)
+    if pr["state"] != "OPEN":
+        raise Stop(3, f"PR #{pr['number']} is {pr['state'].lower()}")
+    if pr["isDraft"]:
+        raise Stop(3, f"PR #{pr['number']} is a draft: mark it ready so CI runs every check")
+    risk = re.search(r"^Risk: (low|medium|high)\b", pr["body"] or "", re.M)
+    if not risk:
+        raise Stop(6, f"PR #{pr['number']} body has no 'Risk: low|medium|high' line")
+    code, message = ci_verdict(pr["repo"], pr["headRefOid"])
+    if code:
+        raise Stop(code, message)
+    return pr, risk.group(1), message
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="scripts/merge", description="Merge a PR only when its gate is green.")
+    parser.add_argument("pr", help="PR number or URL")
+    parser.add_argument("-R", "--repo", help="owner/repo (default: the repo gh sees here)")
+    parser.add_argument("--wait", type=int, default=0, metavar="SECONDS",
+                        help="while CI is running, poll up to SECONDS instead of exiting 5")
+    parser.add_argument("--dry-run", action="store_true", help="run every check, do not merge")
+    parser.add_argument("--owner-approved", action="store_true",
+                        help="the owner said yes to this high-risk PR on a question card")
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return 2 if exc.code else 0
+
+    deadline = time.monotonic() + max(args.wait, 0)
+    try:
+        while True:
+            try:
+                pr, risk, message = evaluate(args)
+                break
+            except Stop as stop:
+                left = deadline - time.monotonic()
+                if stop.code != 5 or left <= 0:
+                    raise
+                print(f"waiting: {stop}", file=sys.stderr)
+                time.sleep(min(POLL_SECONDS, left))
+        print(message)
+        number, sha = str(pr["number"]), pr["headRefOid"]
+        if risk == "high" and not args.owner_approved:
+            raise Stop(7, f"PR #{number} is high risk: ask the owner by question card; "
+                          f"after his yes run scripts/merge {number} --owner-approved")
+        subject = f"{pr['title']} (#{number})"
+        if args.dry_run:
+            print(f"dry run: would squash-merge PR #{number} at {sha[:12]} as {subject!r}")
+            return 0
+        with tempfile.NamedTemporaryFile("w", suffix=".md", encoding="utf-8") as body:
+            body.write(pr["body"] or "")
+            body.flush()
+            # -R keeps gh from touching local branches; it deletes only the remote head branch.
+            gh("pr", "merge", number, "-R", pr["repo"], "--squash", "--delete-branch",
+               "--match-head-commit", sha, "--subject", subject, "--body-file", body.name)
+        merged = json.loads(gh("pr", "view", number, "-R", pr["repo"], "--json", "state,mergeCommit"))
+        commit = (merged.get("mergeCommit") or {}).get("oid", "")
+        if merged.get("state") != "MERGED":
+            raise Stop(1, f"PR #{number} is {merged.get('state')} after the merge call")
+        print(f"merged PR #{number} ({risk} risk{', owner approved' if risk == 'high' else ''}): {commit}")
+        return 0
+    except Stop as stop:
+        print(f"merge refused ({stop.code}): {stop}" if stop.code != 1 else f"merge failed: {stop}", file=sys.stderr)
+        return stop.code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

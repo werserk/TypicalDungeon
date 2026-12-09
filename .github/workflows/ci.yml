@@ -1,0 +1,58 @@
+# The one required check is the job `gate`. Set up by project-init.
+# A draft PR is the author's own loop with scripts/gate: its checks are skipped and `gate` passes with a notice.
+# Ready for review, and every push or edit after that, runs everything.
+name: ci
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: scripts/gate
+        run: scripts/gate
+
+  pr-format:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - name: PR title, body and trailers
+        # HEAD is the PR merged into its base, so HEAD^1 is the base.
+        run: python3 scripts/gate-checks.py pr --event "$GITHUB_EVENT_PATH" --base HEAD^1
+
+  gate:
+    needs: [checks, pr-format]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Draft
+        if: ${{ github.event.pull_request.draft }}
+        run: echo "::notice::Draft PR, checks skipped. Run scripts/gate locally; marking the PR ready runs CI."
+      - name: Every check passed
+        if: ${{ !github.event.pull_request.draft }}
+        env:
+          CHECKS: ${{ needs.checks.result }}
+          PR_FORMAT: ${{ needs.pr-format.result }}
+        run: |
+          echo "checks: $CHECKS, pr-format: $PR_FORMAT"
+          [ "$CHECKS" = success ] && [ "$PR_FORMAT" = success ]
